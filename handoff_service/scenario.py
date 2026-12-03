@@ -198,6 +198,92 @@ def _reset_scenario(checks: list[dict[str, Any]], steps: list[dict[str, Any]]) -
     return {"late_reversals": 1, "early_bad_postings_prevented": 1}
 
 
+def _rack_scenario(checks: list[dict[str, Any]], steps: list[dict[str, Any]]) -> dict[str, Any]:
+    """Exhibition page-rack: a witnessed knob is necessary but never sufficient."""
+    state = new_state()
+    seed_demo(state)
+
+    # 1. Free linkage: the entrusted, witnessed knob turns to the next page.
+    ticket1 = handle(state, {"op": "itinerary_issue", "rack": "RACK-A", "order": "WO-SHOW"})
+    steps.append({"case": "issue itinerary while linkage is free", "result": ticket1})
+    _check(checks, "free linkage itinerary is issued", ticket1["ok"] is True, ticket1)
+    moved = handle(state, {"op": "rack_advance", "ticket": ticket1["ticket_id"]})
+    _check(checks, "rack advances from page 1 to page 2", moved["decision"] == "advanced" and moved["page"] == 2, moved)
+
+    # 2. Retrofit: a block that is only safe when stationary can never be moved.
+    handle(state, {"op": "component_move_policy", "component": "BLK-DUO-1", "policy": "stationary_only"})
+    refused = handle(state, {"op": "itinerary_issue", "rack": "RACK-A"})
+    steps.append({"case": "stationary-only retrofit cannot receive a move ticket", "result": refused})
+    _check(checks, "stationary-only block is refused a ticket",
+           refused["decision"] == "itinerary_refused"
+           and any("stationary_only" in r for r in refused["reasons"]), refused)
+    _check(checks, "no ticket exists while block is stationary-only", state["itineraries"].get("TKT-2") is None)
+
+    # 3. Restore the original block; one reader physically holds the linkage.
+    handle(state, {"op": "component_move_policy", "component": "BLK-DUO-1", "policy": "movable"})
+    ticket2 = handle(state, {"op": "itinerary_issue", "rack": "RACK-A"})
+    _check(checks, "movable block gets a fresh ticket again", ticket2["ok"] is True, ticket2)
+    handle(state, {"op": "reservation_occupy", "reservation": "RSV-1"})
+    blocked = handle(state, {"op": "rack_advance", "ticket": ticket2["ticket_id"]})
+    steps.append({"case": "same safe itinerary blocked by actual linkage occupancy", "result": blocked})
+    _check(checks, "reader-held linkage blocks the advance and records a to-do",
+           blocked["decision"] == "blocked"
+           and blocked["kind"] == "linkage_occupied_by_reservation"
+           and state["todos"][-1]["status"] == "open", blocked)
+    _check(checks, "rack page does not move while the linkage is held", state["racks"]["RACK-A"]["page"] == 2)
+
+    # 4. Reader returns; motion resumes, and the reservation lookup shows the real page.
+    handle(state, {"op": "reservation_release", "reservation": "RSV-1"})
+    ticket3 = handle(state, {"op": "itinerary_issue", "rack": "RACK-A"})
+    resumed = handle(state, {"op": "rack_advance", "ticket": ticket3["ticket_id"]})
+    _check(checks, "advance resumes after the reader returns", resumed["decision"] == "advanced" and resumed["page"] == 3, resumed)
+    lookup = handle(state, {"op": "reservation_lookup", "reservation": "RSV-1"})
+    _check(checks, "reservation lookup reports real page and resolved to-do",
+           lookup["actual_rack_page"] == 3
+           and all(t["status"] == "resolved" for t in lookup["todos"]), lookup)
+
+    # 5. Whole-run exhibition block: urgent read waits until the run ends.
+    handle(state, {"op": "exhibition_block", "id": "EXH-1", "linkage": "LK-MAIN",
+                   "from_page": 3, "to_page": 8, "order": "WO-SHOW"})
+    urgent = handle(state, {"op": "urgent_read_request", "linkage": "LK-MAIN", "order": "WO-URGENT"})
+    steps.append({"case": "urgent read waits behind the exhibition block", "result": urgent})
+    _check(checks, "urgent read is queued, not granted the linkage",
+           urgent["decision"] == "waiting" and state["todos"][-1]["kind"] == "urgent_read_waiting", urgent)
+    ticket4 = handle(state, {"op": "itinerary_issue", "rack": "RACK-A", "order": "WO-SHOW"})
+    foreign = handle(state, {"op": "rack_advance", "ticket": ticket4["ticket_id"]})
+    _check(checks, "foreign advance on the exhibition linkage is blocked",
+           foreign["kind"] == "linkage_held_by_exhibition_other_owner", foreign)
+    owner = handle(state, {"op": "rack_advance", "ticket": ticket4["ticket_id"], "exhibition": "EXH-1"})
+    _check(checks, "exhibition owner advances to page 4", owner["page"] == 4, owner)
+
+    # 6. Safe-stop hand-off records the real page; nothing moves until personal return.
+    handoff = handle(state, {"op": "linkage_handoff", "reservation": "RSV-1",
+                             "exhibition": "EXH-1", "request": "early proofread"})
+    steps.append({"case": "linkage handed to reader at the safe stop", "result": handoff})
+    _check(checks, "hand-off records the true page number", handoff["handoff"]["page_at_handoff"] == 4, handoff)
+    ticket5 = handle(state, {"op": "itinerary_issue", "rack": "RACK-A"})
+    during = handle(state, {"op": "rack_advance", "ticket": ticket5["ticket_id"], "exhibition": "EXH-1"})
+    _check(checks, "motion stays blocked while the reader holds the linkage",
+           during["kind"] == "linkage_occupied_by_reservation" and state["racks"]["RACK-A"]["page"] == 4, during)
+    returned = handle(state, {"op": "linkage_return", "reservation": "RSV-1", "late": True})
+    _check(checks, "personal return records a late-return slip and frees the linkage",
+           returned["late"] is True and returned["linkage"]["holder"] is None, returned)
+    ticket6 = handle(state, {"op": "itinerary_issue", "rack": "RACK-A"})
+    after = handle(state, {"op": "rack_advance", "ticket": ticket6["ticket_id"], "exhibition": "EXH-1"})
+    _check(checks, "exhibition resumes at page 5 after the return", after["page"] == 5, after)
+
+    handle(state, {"op": "exhibition_release", "id": "EXH-1"})
+    urgent_now = handle(state, {"op": "urgent_read_request", "linkage": "LK-MAIN", "order": "WO-URGENT"})
+    _check(checks, "urgent read is accepted once the exhibition run ends",
+           urgent_now["decision"] == "accepted", urgent_now)
+    return {
+        "final_page": state["racks"]["RACK-A"]["page"],
+        "todos_open": sum(1 for t in state["todos"] if t["status"] == "open"),
+        "late_returns": len(state["late_returns"]),
+        "legacy_orders_intact": sorted(state["orders"].keys()),
+    }
+
+
 def run_demo() -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     steps: list[dict[str, Any]] = []
@@ -206,6 +292,7 @@ def run_demo() -> dict[str, Any]:
         summaries.append({"provenance": _main_provenance_scenario(checks, steps)})
         summaries.append({"backup": _backup_scenario(checks, steps)})
         summaries.append({"reset": _reset_scenario(checks, steps)})
+        summaries.append({"rack": _rack_scenario(checks, steps)})
         passed = all(c["passed"] for c in checks)
     except Exception as exc:  # noqa: BLE001 - demo should report failure JSON
         return {"all_assertions_passed": False, "error": type(exc).__name__, "message": str(exc),

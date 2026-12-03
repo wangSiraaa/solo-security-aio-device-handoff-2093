@@ -1224,7 +1224,11 @@ def handle(state: JSONDict, command: JSONDict) -> JSONDict:
         raise HandOffError("missing_op", "command requires op")
     handler = COMMANDS.get(op)
     if handler is None:
-        raise HandOffError("unknown_op", f"unknown operation {op}", {"known": sorted(COMMANDS)})
+        handler = RACK_COMMANDS.get(op)
+    if handler is None:
+        raise HandOffError("unknown_op", f"unknown operation {op}", {"known": sorted(set(COMMANDS) | set(RACK_COMMANDS))})
+    # Rack-domain state is additive; old state files gain the extra keys lazily.
+    ensure_extensions(state)
     args = dict(command)
     args.pop("op", None)
     args.pop("command", None)
@@ -1263,4 +1267,17 @@ def seed_demo(state: JSONDict) -> JSONDict:
                    "title": "reloadable pattern order"})
 
     state["bus"]["backup_board"] = "BLK-BACKUP-9"
-    return {"seeded": "bench3", "components": 3, "patterns": 2}
+
+    # Simulated exhibition page-rack domain sharing one physical linkage.
+    handle(state, {"op": "linkage_register", "id": "LK-MAIN", "name": "shared display linkage"})
+    handle(state, {"op": "rack_register", "id": "RACK-A", "linkage": "LK-MAIN",
+                   "page": 1, "max_page": 8, "fixture": "F1"})
+    # The reader on duty is checked in and already holds a same-shift reservation.
+    handle(state, {"op": "reader_attendance", "reader": "reader-7", "present": True})
+    handle(state, {"op": "reservation_create", "id": "RSV-1", "reader": "reader-7",
+                   "linkage": "LK-MAIN", "page": 4, "title": "scheduled proofreading hold"})
+    return {"seeded": "bench3", "components": 3, "patterns": 2, "racks": 1, "linkages": 1}
+
+
+# Imported last: the rack domain builds on the core's evidence-chain primitives.
+from .rack import RACK_COMMANDS, ensure_extensions  # noqa: E402

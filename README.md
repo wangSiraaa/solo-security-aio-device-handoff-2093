@@ -24,7 +24,7 @@
 python3 -m unittest discover -s tests -v
 ```
 
-内置场景使用内存状态，包含 **32 项断言**，覆盖：
+内置场景使用内存状态，包含 **49 项断言**，覆盖：
 
 - 原读头在夹具锁住时读样号 → WO-V 正式记录；
 - 同端口改接未确认来源 → 只进 `quarantine`；
@@ -186,3 +186,80 @@ curl -s -X POST http://127.0.0.1:8765/api/dispatch \
 `component_register`、`seal_add`、`install`、`remove`、`witness`、`freeze`、`unfreeze`、`pattern_register`、`fixture_load`、`fixture_lock`、`pattern_unload`、`order_create`、`input`、`buffer_read`、`collect`、`bus_disconnect_original`、`bus_connect_backup`、`bus_switch_backup`、`backup_attach`、`backup_detach`、`handoff_create`、`receipt_record`、`attestation_add`、`claim`、`return_channel`、`advise`、`show`、`reset`。
 
 所有状态变化都追加到 `audit`，完整状态可经 `show` 或 `GET /api/state` 导出。
+
+## 模拟展页架：见证有效不等于随时能转
+
+展页架域复用上面的整条证据链，并补上物理层裁决。核心区分是两步，不能合并：
+
+1. **`itinerary_issue`（设备席签安全行程/移动凭）** 只看设备侧：接线杆实际接通、旋钮所在接口已安装且见证有效、封存映射仍在、读头没有占作工况（`reader_engage`）、页架未锁（`rack_lock`）、刻板移动策略允许（`component_move_policy`）。
+2. **`rack_advance`（实际推动）** 先重新核对凭上的设备证据（中途冻结/换件/改策略则凭作废，记 `ticket_evidence_stale` 待办），再看**连杆此刻的真实占用**。持有有效见证、甚至持有有效行程，都不能越过占用检查。
+
+> 两个受托电路可以连着同一副连杆。页架 `RACK-A` 经 `LK-MAIN` 与旋钮/读头域共用这副连杆；只有合成刻板、连杆位置和设备回执参与裁决。
+
+### 谁会让连杆转不动（推动时留确切待办，不静默丢弃）
+
+| 占用方 | 命令来源 | `rack_advance` 结果 |
+|---|---|---|
+| 读样员依预约实占 | `reservation_occupy` | `blocked / linkage_occupied_by_reservation`，待办含预约号、读者、当前页 |
+| 参观停页承诺 | `tour_commit` | `blocked / linkage_held_for_tour_stop`，`tour_complete` 前页架不动 |
+| 展览整段独占 | `exhibition_block` | 只有带同一 `--exhibition` 身份的凭可推；其他人得 `linkage_held_by_exhibition_other_owner` |
+| 已到末页 | — | `blocked / rack_at_last_page` |
+| 签凭后证据变化 | `freeze`/换件/改策略 | `blocked / ticket_evidence_stale`，须重新签行程 |
+
+行程凭是**一次性**的：成功推动后状态变为 `consumed`，再推报 `ticket_not_issued`。被挡住时凭保持 `issued`，占用解除后可原样再推。
+
+### 值班窗口与交手语义
+
+- `reader_attendance` 登记实到；建预约（`reservation_create`）要求读者本人当班。
+- `linkage_handoff` 在安全停点把连杆交给读样员，**记录交手时的真实页号**；展览段同时置 `paused`。交手期间任何运动续起都被挡。
+- 交手后的连杆只能由 `linkage_return`（本人真归还）释放；通用的 `reservation_release` 会报 `reader_must_return_in_person`。归还后展览自动恢复运动资格。
+- `linkage_return --late` 或事后 `late_return_note` 登记迟到归还联（设备回执），预约打上 `late` 标记。
+- `reservation_lookup` 从预约号查真实页位置、交手记录、欠办待办和迟到联；老工单（`WO-V`/`WO-R` 等）始终继续可查。
+- 展览独占期间到达的急读纸样单（`urgent_read_request`）只登记 `urgent_read_waiting` 等待，不夺连杆；`exhibition_release` 后再请求即 `accepted`。
+- 离架前必读的易逝纸样仍受原机制保护：`advise` 建议留在原台，未取回缓冲时切备用板要求 `--accept-loss`。
+
+### 题目验收序列
+
+```bash
+./handoff demo                       # 49 项断言，含展页架场景
+bash examples/acceptance_rack.sh     # 逐步 CLI 演示，打印每个裁决
+```
+
+关键步骤（状态文件隔离在 `/tmp`）：
+
+```bash
+STATE=/tmp/rack.json
+./handoff --state "$STATE" seed
+
+# 无人占连杆：见证过的旋钮确实转到下一页
+T=$(./handoff --state "$STATE" --compact call --op itinerary_issue --rack RACK-A \
+    | python3 -c 'import json,sys;print(json.load(sys.stdin)["ticket_id"])')
+./handoff --state "$STATE" call --op rack_advance --ticket "$T"
+# => "decision": "advanced", "from_page": 1, "page": 2
+
+# 改装为锁在原位方安全的刻板：移动凭签不出来
+./handoff --state "$STATE" call --op component_move_policy \
+  --component BLK-DUO-1 --policy stationary_only
+./handoff --state "$STATE" call --op itinerary_issue --rack RACK-A
+# => "decision": "itinerary_refused"，stationary_only 原因，无 TKT 产生
+
+# 换回原刻板；一名读样员依预约实占连杆，同一幅安全行程也推不动
+./handoff --state "$STATE" call --op component_move_policy \
+  --component BLK-DUO-1 --policy movable
+T=$(./handoff --state "$STATE" --compact call --op itinerary_issue --rack RACK-A \
+    | python3 -c 'import json,sys;print(json.load(sys.stdin)["ticket_id"])')
+./handoff --state "$STATE" call --op reservation_occupy --reservation RSV-1
+./handoff --state "$STATE" call --op rack_advance --ticket "$T"
+# => "decision": "blocked", "kind": "linkage_occupied_by_reservation"，并留 TODO
+
+# 归还后续起；从预约号查真实页与欠办；老工单仍在
+./handoff --state "$STATE" call --op reservation_release --reservation RSV-1
+./handoff --state "$STATE" call --op reservation_lookup --reservation RSV-1
+./handoff --state "$STATE" order WO-V
+```
+
+### 展页架域操作一览
+
+`linkage_register`、`rack_register`、`rack_lock`、`component_move_policy`、`reader_attendance`、`reader_engage`、`reader_release`、`reservation_create`、`reservation_occupy`、`reservation_release`、`reservation_lookup`、`tour_commit`、`tour_complete`、`itinerary_issue`、`rack_advance`、`exhibition_block`、`exhibition_release`、`urgent_read_request`、`linkage_handoff`、`linkage_return`、`late_return_note`。
+
+这些键在旧状态文件上按需惰性补齐，老状态可直接继续使用。

@@ -75,7 +75,9 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--state", default=argparse.SUPPRESS, help="JSON state file")
     common.add_argument("--compact", action="store_true", default=argparse.SUPPRESS, help="compact JSON output")
 
-    parser = argparse.ArgumentParser(prog="handoff", description="Repair-bench peripheral hand-off service")
+    parser = argparse.ArgumentParser(
+        prog="handoff", description="Repair-bench peripheral hand-off service", allow_abbrev=False
+    )
     parser.add_argument("--state", default=DEFAULT_STATE_PATH, help="JSON state file")
     parser.add_argument("--compact", action="store_true", default=False, help="compact JSON output")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -95,12 +97,19 @@ def build_parser() -> argparse.ArgumentParser:
         ("--pattern", "pattern"), ("--board", "board"), ("--buffer", "buffer"),
         ("--handoff", "handoff"), ("--from-path", "from_path"), ("--note", "note"),
         ("--effective-seq", "effective_seq"),
+        ("--rack", "rack"), ("--linkage", "linkage"), ("--reservation", "reservation"),
+        ("--reader", "reader"), ("--exhibition", "exhibition"), ("--ticket", "ticket"),
+        ("--request", "request"), ("--page", "page"), ("--max-page", "max_page"),
+        ("--from-page", "from_page"), ("--to-page", "to_page"),
+        ("--steps", "steps"), ("--policy", "policy"), ("--title", "title"),
+        ("--requested-by", "requested_by"), ("--kind", "kind"), ("--status", "status"),
     ]:
         call.add_argument(flag, dest=dest)
     for flag, dest in [
         ("--entrusted", "entrusted"), ("--locked", "locked"),
         ("--rereadable", "rereadable"), ("--accept-loss", "accept_loss"),
         ("--force", "force"), ("--replace", "replace"), ("--fail", "fail"),
+        ("--present", "present"), ("--late", "late"),
     ]:
         call.add_argument(flag, dest=dest, action="store_true", default=None)
 
